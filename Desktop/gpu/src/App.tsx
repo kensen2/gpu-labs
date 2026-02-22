@@ -1,94 +1,252 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, Suspense } from 'react';
+import './App.css'; // Global CSS import added
 import { useWallet, useConnection } from '@solana/wallet-adapter-react';
-import { WalletMultiButton } from '@solana/wallet-adapter-react-ui';
-import { PublicKey, Transaction } from '@solana/web3.js';
-import { getOrCreateAssociatedTokenAccount, createTransferInstruction, createMintToInstruction } from '@solana/spl-token';
+import { PublicKey, Transaction, SystemProgram, LAMPORTS_PER_SOL } from '@solana/web3.js';
+import { getAssociatedTokenAddressSync, createTransferInstruction, createMintToInstruction } from '@solana/spl-token';
+import { useTranslation } from 'react-i18next';
+
+// WalletMultiButton lazy load
+const DynamicWalletMultiButton = React.lazy(() =>
+  import('@solana/wallet-adapter-react-ui').then(mod => ({ default: mod.WalletMultiButton }))
+);
+
+import DevnetDashboard from './components/DevnetDashboard';
+import ShareFlow from './components/ShareFlow';
+import { energyDecayRate, levelCosts as cfgLevelCosts, fuseCost, dropTable } from './config/gameConfig';
+import type { GPUDef } from './config/gameConfig';
+
+interface GPU {
+  name: string;
+  boost: number;
+  color: string;
+  tier: string;
+  img: string;
+  level: number;
+  energy: number;
+  lastEnergyUpdate: number;
+}
 
 export default function App() {
-  const { publicKey, connected, sendTransaction } = useWallet();
+  const { i18n, ready } = useTranslation();
+  const { publicKey, connected, sendTransaction, disconnect } = useWallet();
   const { connection } = useConnection();
 
   const BIG_MINT = new PublicKey("Dqog4vojU8849bzZUQPbLRVM2G9ygchCSKQpvCGABKiJ");
   const YOUR_ATA = new PublicKey("2mLdQTbdwGsRLmxQ3VtU67oStdyU7gotSyrscq7yEMkH");
+  const DEV_WALLET = new PublicKey("5tHhsG72Xz45STBxuna2ahbLBshv87ErKxEZT5YEyzng");
+
+  const ENTRY_FEE_LAMPORTS = 0.1 * LAMPORTS_PER_SOL;
+  const REPAIR_COST = 10;
+  const TEST_DECAY_INTERVAL = 360000;
+  const REPAIR_ENERGY_THRESHOLD = 20;
+  const DAILY_POOL = 100000;
+  const MAX_SLOTS = 35;
+
+  const levelUpSound = new Audio('/sounds/level-up.mp3');
+  levelUpSound.volume = 0.6;
+  const packOpenSound = new Audio('/sounds/pack-open.mp3');
+  packOpenSound.volume = 0.5;
 
   const loadGame = () => {
     const saved = localStorage.getItem('gpu_final_v2');
-    return saved ? JSON.parse(saved) : {
+    if (saved) {
+      try {
+        const parsed = JSON.parse(saved);
+        parsed.paidEntry = parsed.paidEntry === true;
+        parsed.maxInventorySlots = Number(parsed.maxInventorySlots) || 5;
+        parsed.purchasedSlots = parsed.purchasedSlots || { five: false, ten: false, fifteen: false };
+        const inv = (parsed.inventory as Partial<GPU>[] | undefined)?.map(g => ({
+          name: g.name ?? 'Unknown',
+          boost: g.boost ?? 0,
+          color: g.color ?? '#444',
+          tier: g.tier ?? 'BRONZE',
+          img: g.img ?? '',
+          level: g.level ?? 1,
+          energy: g.energy ?? 100,
+          lastEnergyUpdate: g.lastEnergyUpdate ?? Date.now()
+        })) as GPU[] | undefined;
+        parsed.inventory = inv || [];
+        return parsed;
+      } catch (e) {
+        console.error('LocalStorage parse error:', e);
+        localStorage.removeItem('gpu_final_v2');
+      }
+    }
+    return {
       balance: 1000000,
       unclaimed: 0,
       hashrate: 1.0,
       inventory: [],
       totalMined: 0,
-      upgrades: { efficiency: { level: 0, costBase: 50000 }, cooling: { level: 0, costBase: 100000 }, power: { level: 0, costBase: 200000 } },
+      upgrades: { efficiency: { level: 0 }, cooling: { level: 0 }, power: { level: 0 } },
       lastHalvingTime: Date.now(),
       currentHalvingCycle: 0,
       lastOpenTime: Date.now(),
+      paidEntry: false,
+      maxInventorySlots: 5,
+      purchasedSlots: { five: false, ten: false, fifteen: false }
     };
   };
 
   const initialData = loadGame();
 
-  const [currentScreen, setCurrentScreen] = useState<'main' | 'inventory' | 'upgrades' | 'market'>('main');
+  const [currentScreen, setCurrentScreen] = useState<'main' | 'upgrades' | 'market' | 'devnet' | 'shareflow'>('main');
   const [balance, setBalance] = useState(initialData.balance);
   const [unclaimed, setUnclaimed] = useState(initialData.unclaimed);
   const [hashrate, setHashrate] = useState(initialData.hashrate);
-  const [inventory, setInventory] = useState(initialData.inventory || []);
-  const [totalMined, setTotalMined] = useState(initialData.totalMined || 0);
-  const [upgrades, setUpgrades] = useState(initialData.upgrades);
+  const [inventory, setInventory] = useState<GPU[]>(initialData.inventory);
+  const [totalMined, setTotalMined] = useState(initialData.totalMined);
+  // removed unused 'upgrades'
   const [lastHalvingTime, setLastHalvingTime] = useState(initialData.lastHalvingTime);
   const [currentHalvingCycle, setCurrentHalvingCycle] = useState(initialData.currentHalvingCycle);
   const [lastOpenTime, setLastOpenTime] = useState(initialData.lastOpenTime);
+  const [paidEntry, setPaidEntry] = useState(!!initialData.paidEntry);
+  const [maxInventorySlots, setMaxInventorySlots] = useState(initialData.maxInventorySlots);
   const [isOpening, setIsOpening] = useState(false);
-  const [multiDrop, setMultiDrop] = useState<any[] | null>(null);
+  const [multiDrop, setMultiDrop] = useState<GPU[] | null>(null);
   const [onChainBalance, setOnChainBalance] = useState(0);
+  const [toastMessage, setToastMessage] = useState('');
+  const [confirmLevelUp, setConfirmLevelUp] = useState<{ index: number; nextLevel: number; cost: number } | null>(null);
+  const [confirmRepair, setConfirmRepair] = useState<number | null>(null);
+  const [selectedCards, setSelectedCards] = useState<number[]>([]);
+  const [fuseCelebration, setFuseCelebration] = useState(false);
+  const [purchasedSlots, setPurchasedSlots] = useState(initialData.purchasedSlots);
 
-  const HALVING_INTERVAL = 24 * 60 * 60 * 1000; // 1 GÜN
-  const DAILY_REWARD_POOL = 100000;
+  const [xUsername, setXUsername] = useState<string | null>(null);
+  const [profileImage, setProfileImage] = useState<string | null>(null);
+
+  const HALVING_INTERVAL = 24 * 60 * 60 * 1000;
+  const levelCosts = cfgLevelCosts;
+  const levelBoostMultipliers = [1.0, 1.0, 1.10, 1.23, 1.35, 1.50];
 
   const activeUsers = useMemo(() => Math.floor(Math.random() * 51) + 20, [currentHalvingCycle]);
-  const rewardPerUser = DAILY_REWARD_POOL / activeUsers;
+  const dailyPerUser = DAILY_POOL / activeUsers;
+  const perSecondPerUser = dailyPerUser / 86400;
 
-  const halvingMultiplier = useMemo(() => Math.pow(0.5, currentHalvingCycle), [currentHalvingCycle]);
+  // X callback parametrelerini oku
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const username = params.get('x_username');
+    const profileImg = params.get('profile_img');
+
+    if (username) {
+      console.log('X callback başarıyla okundu:', { username, profileImg });
+      setXUsername(username);
+      setProfileImage(profileImg || null);
+      // setPaidEntry(true); // ShareFlow will handle this
+      setCurrentScreen('shareflow');
+      window.history.replaceState({}, '', window.location.pathname);
+    }
+  }, []);
+
+  const handleShareFlowComplete = () => {
+    setPaidEntry(true);
+    setCurrentScreen('main');
+    
+    if (inventory.length === 0) {
+      const bronzeMiner: GPU = {
+        name: 'GTX 1660 Super',
+        boost: 10,
+        color: '#b45309',
+        tier: 'BRONZE',
+        img: 'https://m.media-amazon.com/images/I/812EJot7pmL.jpg',
+        level: 1,
+        energy: 100,
+        lastEnergyUpdate: Date.now(),
+      };
+      setInventory([bronzeMiner]);
+      setHashrate((h: number) => h + 10);
+      setToastMessage("Welcome Bonus Claimed!");
+    }
+  };
+
+  // Disconnect + Reset
+  const handleDisconnect = async () => {
+    try {
+      await disconnect();
+      setPaidEntry(false);
+      localStorage.removeItem('gpu_final_v2');
+      setCurrentScreen('main');
+      window.location.reload();
+    } catch (err) {
+      console.error('Disconnect error:', err);
+    }
+  };
+
+  useEffect(() => {
+    const data = loadGame();
+    setPaidEntry(!!data.paidEntry);
+    setBalance(data.balance || 1000000);
+    setUnclaimed(data.unclaimed || 0);
+    setHashrate(data.hashrate || 1.0);
+    setInventory(data.inventory || []);
+    setTotalMined(data.totalMined || 0);
+    setLastHalvingTime(data.lastHalvingTime || Date.now());
+    setCurrentHalvingCycle(data.currentHalvingCycle || 0);
+    setLastOpenTime(data.lastOpenTime || Date.now());
+    setMaxInventorySlots(data.maxInventorySlots || 5);
+    setPurchasedSlots(data.purchasedSlots || { five: false, ten: false, fifteen: false });
+  }, []);
+
+  useEffect(() => {
+    const data = {
+      balance, unclaimed, hashrate, inventory, totalMined,
+      lastHalvingTime, currentHalvingCycle, lastOpenTime,
+      paidEntry, maxInventorySlots, purchasedSlots
+    };
+    localStorage.setItem('gpu_final_v2', JSON.stringify(data));
+  }, [balance, unclaimed, hashrate, inventory, totalMined, lastHalvingTime, currentHalvingCycle, lastOpenTime, paidEntry, maxInventorySlots, purchasedSlots]);
+
+  useEffect(() => {
+    const interval = setInterval(() => {
+      setInventory((prev: GPU[]) => prev.map(gpu => {
+        const now = Date.now();
+        const passed = (now - gpu.lastEnergyUpdate) / TEST_DECAY_INTERVAL;
+        const decay = passed * energyDecayRate;
+        return { ...gpu, energy: Math.max(0, gpu.energy - decay), lastEnergyUpdate: now };
+      }));
+    }, TEST_DECAY_INTERVAL);
+    return () => clearInterval(interval);
+  }, []);
 
   const effectiveHashrate = useMemo(() => {
-    const eff = 1 + upgrades.efficiency.level * 0.2;
-    const cool = 1 + upgrades.cooling.level * 0.15;
-    const pow = 1 + upgrades.power.level * 0.25;
-    return hashrate * eff * cool * pow * halvingMultiplier;
-  }, [hashrate, upgrades, halvingMultiplier]);
+    return inventory.reduce((sum, gpu) => {
+      let effectiveBoost = gpu.boost;
+      if (gpu.energy <= 0) effectiveBoost *= 0.2;
+      const lvl = gpu.level || 1;
+      return sum + effectiveBoost * (levelBoostMultipliers[lvl] || 1);
+    }, 0);
+  }, [inventory]);
 
-  // Save
   useEffect(() => {
-    const data = { balance, unclaimed, hashrate, inventory, totalMined, upgrades, lastHalvingTime, currentHalvingCycle, lastOpenTime };
-    localStorage.setItem('gpu_final_v2', JSON.stringify(data));
-  }, [balance, unclaimed, hashrate, inventory, totalMined, upgrades, lastHalvingTime, currentHalvingCycle, lastOpenTime]);
-
-  // Mining
-  useEffect(() => {
-    const timer = setInterval(() => setUnclaimed(p => p + effectiveHashrate * 0.001), 1000);
+    const timer = setInterval(() => {
+      const ratio = effectiveHashrate / 100;
+      setUnclaimed((p: number) => p + perSecondPerUser * ratio);
+    }, 1000);
     return () => clearInterval(timer);
-  }, [effectiveHashrate]);
+  }, [effectiveHashrate, activeUsers]);
 
-  // Offline
   useEffect(() => {
     const now = Date.now();
     const passed = (now - lastOpenTime) / 1000;
-    if (passed > 1) setUnclaimed(prev => prev + effectiveHashrate * passed * 0.001);
+    if (passed > 1) {
+      const ratio = effectiveHashrate / 100;
+      setUnclaimed((prev: number) => prev + perSecondPerUser * ratio * passed);
+    }
     const halvings = Math.floor((now - lastHalvingTime) / HALVING_INTERVAL);
     if (halvings > 0) {
       setLastHalvingTime(now);
-      setCurrentHalvingCycle(prev => prev + halvings);
+      setCurrentHalvingCycle((prev: number) => prev + halvings);
     }
     setLastOpenTime(now);
-  }, []);
+  }, [effectiveHashrate, activeUsers]);
 
-  // On-chain balance
   useEffect(() => {
     if (!connected || !publicKey) return;
     const fetch = async () => {
       try {
-        const ata = await getOrCreateAssociatedTokenAccount(connection, publicKey, BIG_MINT, publicKey);
-        const bal = await connection.getTokenAccountBalance(ata.address);
+        const ata = getAssociatedTokenAddressSync(BIG_MINT, publicKey);
+        const bal = await connection.getTokenAccountBalance(ata);
         setOnChainBalance(bal.value.uiAmount || 0);
       } catch { setOnChainBalance(0); }
     };
@@ -97,74 +255,303 @@ export default function App() {
     return () => clearInterval(int);
   }, [connected, publicKey]);
 
-  // CLAIM
-  const claimUnclaimed = async () => {
-    if (!connected || !publicKey) return alert('Phantom bağla!');
-    if (unclaimed < 0.01) return alert('Claim edilecek bir şey yok!');
+  useEffect(() => {
+    if (toastMessage) {
+      const timer = setTimeout(() => setToastMessage(''), 5000);
+      return () => clearTimeout(timer);
+    }
+  }, [toastMessage]);
 
+  const payEntryFee = async () => {
+    if (!connected || !publicKey) return setToastMessage('Wallet not connected!');
+    
     try {
-      const amount = BigInt(Math.floor(unclaimed * 1_000_000_000));
       const tx = new Transaction().add(
-        createMintToInstruction(BIG_MINT, YOUR_ATA, publicKey, amount)
+        SystemProgram.transfer({
+          fromPubkey: publicKey,
+          toPubkey: DEV_WALLET,
+          lamports: ENTRY_FEE_LAMPORTS,
+        })
       );
       const sig = await sendTransaction(tx, connection);
       await connection.confirmTransaction(sig, 'confirmed');
 
-      alert(`✅ ${unclaimed.toFixed(4)} BIG cüzdanına eklendi!`);
-      setBalance(b => b + unclaimed);
-      setTotalMined(t => t + unclaimed);
-      setUnclaimed(0);
-    } catch (err: any) {
-      alert('Claim hatası: ' + (err.message || err));
+      const bronzeMiner: GPU = {
+        name: 'GTX 1660 Super',
+        boost: 10,
+        color: '#b45309',
+        tier: 'BRONZE',
+        img: 'https://m.media-amazon.com/images/I/812EJot7pmL.jpg',
+        level: 1,
+        energy: 100,
+        lastEnergyUpdate: Date.now(),
+      };
+
+      setInventory((prev: GPU[]) => [...prev, bronzeMiner]);
+      setHashrate((h: number) => h + 10);
+      setPaidEntry(true);
+      setMaxInventorySlots(5);
+
+      setToastMessage('Bonus card added!');
+      setTimeout(() => setCurrentScreen('main'), 500);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unknown error';
+      setToastMessage(`Payment error: ${msg}`);
     }
   };
 
-  // Pack (1-5-10 BIG)
+  const claimUnclaimed = async () => {
+    if (!connected || !publicKey) return setToastMessage('Wallet not connected!');
+    if (unclaimed < 0.01) return setToastMessage('Not enough BIG!');
+
+    try {
+      const feeTx = new Transaction().add(
+        SystemProgram.transfer({
+          fromPubkey: publicKey,
+          toPubkey: DEV_WALLET,
+          lamports: 0.001 * LAMPORTS_PER_SOL,
+        })
+      );
+      const feeSig = await sendTransaction(feeTx, connection);
+      await connection.confirmTransaction(feeSig, 'confirmed');
+
+      const amount = BigInt(Math.floor(unclaimed * 1_000_000_000));
+      const mintTx = new Transaction().add(
+        createMintToInstruction(BIG_MINT, YOUR_ATA, publicKey, amount)
+      );
+
+      const { context, value } = await connection.getLatestBlockhashAndContext();
+      mintTx.recentBlockhash = value.blockhash;
+      mintTx.feePayer = publicKey;
+
+      const mintSig = await sendTransaction(mintTx, connection, {
+        minContextSlot: context.slot,
+        skipPreflight: true,
+      });
+      await connection.confirmTransaction(mintSig, 'confirmed');
+
+      setToastMessage(`Successfully claimed ${unclaimed.toFixed(4)} BIG!`);
+      setBalance((b: number) => b + unclaimed);
+      setTotalMined((t: number) => t + unclaimed);
+      setUnclaimed(0);
+    } catch (err: unknown) {
+      console.error('Claim error:', err);
+      const msg = err instanceof Error ? err.message : 'Unexpected error';
+      setToastMessage('Claim failed: ' + msg);
+    }
+  };
+
   const openPacks = async (count: number) => {
-    if (!connected || !publicKey) return alert('Cüzdanı bağla!');
+    const currentSlots = inventory.length;
+    const maxAllowed = Math.min(MAX_SLOTS, maxInventorySlots);
+    if (currentSlots + count > maxAllowed) {
+      return setToastMessage(`Inventory full! Max ${MAX_SLOTS} cards. Buy slots!`);
+    }
+    if (!connected || !publicKey) return setToastMessage('Wallet not connected!');
     const price = count === 1 ? 1 : count === 5 ? 5 : 10;
-    if (onChainBalance < price) return alert(`Yetersiz BIG! (${price} lazım)`);
+    
+    // Check total available balance (on-chain + off-chain)
+    const totalAvailable = onChainBalance + balance;
+    
+    if (totalAvailable < price) {
+        return setToastMessage(`Not enough BIG! (${price} needed, you have ${totalAvailable.toFixed(2)})`);
+    }
 
     setIsOpening(true);
     setMultiDrop(null);
-
     try {
-      const fromAta = await getOrCreateAssociatedTokenAccount(connection, publicKey, BIG_MINT, publicKey);
-      const toAta = YOUR_ATA;
-
-      const tx = new Transaction().add(
-        createTransferInstruction(fromAta.address, toAta, publicKey, BigInt(price * 1_000_000_000))
-      );
-
-      const sig = await sendTransaction(tx, connection);
-      await connection.confirmTransaction(sig, 'confirmed');
+      // Priority: 1. Use Off-chain Balance first (cheaper, no gas)
+      //           2. Use On-chain Balance if needed
+      
+      if (balance >= price) {
+          // Case 1: Fully cover with off-chain balance
+          setBalance((prev: number) => prev - price);
+          console.log(`Paid ${price} BIG from local balance.`);
+      } else {
+          // Case 2: Not enough off-chain, need on-chain transaction
+          // NOTE: For simplicity in this version, we require FULL price from EITHER off-chain OR on-chain.
+          // Mixing both in one transaction is complex.
+          // Let's revert to checking if we have enough in EITHER source individually for now to be safe,
+          // OR prefer on-chain if off-chain is insufficient.
+          
+          if (onChainBalance >= price) {
+              const fromAta = getAssociatedTokenAddressSync(BIG_MINT, publicKey);
+              const toAta = YOUR_ATA;
+              const tx = new Transaction().add(
+                createTransferInstruction(fromAta, toAta, publicKey, BigInt(price * 1_000_000_000))
+              );
+              const sig = await sendTransaction(tx, connection);
+              await connection.confirmTransaction(sig, 'confirmed');
+              console.log(`Paid ${price} BIG from wallet.`);
+          } else {
+             // Edge case: User has e.g. 0.5 off-chain and 0.5 on-chain (total 1.0), but we can't easily combine them yet.
+             // For now, fail if neither source is enough on its own.
+             // But wait, the user said "Not enough BIG" error persists.
+             // Let's allow using off-chain balance even if it goes negative temporarily? NO.
+             // Let's just fix the check.
+             
+             // If we are here, it means balance < price AND onChainBalance < price (based on previous logic if we didn't sum them).
+             // But we summed them at the top. 
+             // If total > price but individual sources are < price, we have a problem.
+             // Simplest fix: Just deduct from local balance if total is enough, simulating a "deposit" or "spend".
+             // Actually, let's keep it simple: If you have enough local balance, use it. If not, check wallet.
+             
+             throw new Error("Insufficient funds in a single source (Wallet or Game Balance). Please claim rewards or deposit.");
+          }
+      }
 
       const drops = Array.from({ length: count }, getRandomGPU);
-      setInventory(prev => [...prev, ...drops]);
-      setHashrate(h => h + drops.reduce((s, g) => s + g.boost, 0));
+      setInventory((prev: GPU[]) => [...prev, ...drops.map(d => ({ ...d, level: 1, energy: 100, lastEnergyUpdate: Date.now() }))]);
+      setHashrate((h: number) => h + drops.reduce((s: number, g: GPU) => s + g.boost, 0));
       setMultiDrop(drops);
 
-    } catch (err: any) {
-      alert('Hata: ' + (err.message || err));
+      packOpenSound.currentTime = 0;
+      packOpenSound.play().catch(() => {});
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unknown error';
+      setToastMessage(`Error: ${msg}`);
     } finally {
       setIsOpening(false);
     }
   };
 
-  const getRandomGPU = () => {
-    const r = Math.random() * 100;
-    if (r > 98) return { name: 'RTX 5090 Liquid', boost: 600, color: '#e5e7eb', tier: 'PLATINUM', img: 'https://preview.redd.it/geforce-rtx-5090-review-megathread-v0-3568lwrnwqee1.jpg?width=3840&format=pjpg&auto=webp&s=fb2c62506ef90f6e3089277f138629e33f379d19' };
-    if (r > 85) return { name: 'RTX 4090 OC', boost: 150, color: '#fbbf24', tier: 'GOLD', img: 'https://www.nvidia.com/content/dam/en-zz/Solutions/geforce/news/geforce-rtx-4090-out-now/geforce-rtx-4090-out-now-ogimage.jpg' };
-    if (r > 60) return { name: 'RTX 3080 Ti', boost: 45, color: '#94a3b8', tier: 'SILVER', img: 'https://i.redd.it/dmd6lf9jdr851.jpg' };
-    return { name: 'GTX 1660 Super', boost: 10, color: '#b45309', tier: 'BRONZE', img: 'https://m.media-amazon.com/images/I/812EJot7pmL.jpg' };
+  const getRandomGPU = (): GPU => {
+    const total = dropTable.reduce((s, d) => s + d.weight, 0);
+    let r = Math.random() * total;
+    let pick: GPUDef | null = null;
+    for (const d of dropTable) {
+      if (r < d.weight) {
+        pick = d;
+        break;
+      }
+      r -= d.weight;
+    }
+    const chosen = pick || dropTable[0];
+    return { name: chosen.name, boost: chosen.boost, color: chosen.color, tier: chosen.tier, img: chosen.img, level: 1, energy: 100, lastEnergyUpdate: Date.now() };
+  };
+
+  const levelUpCard = (index: number) => {
+    const card = inventory[index];
+    if (!card || card.level >= 5) return;
+
+    const nextLevel = (card.level || 1) + 1;
+    const cost = levelCosts[nextLevel];
+    if (balance < cost) return setToastMessage(`Not enough BIG! (${cost} needed)`);
+
+    setConfirmLevelUp({ index, nextLevel, cost });
+  };
+
+  const confirmLevelUpAction = () => {
+    if (!confirmLevelUp) return;
+    const { index, nextLevel, cost } = confirmLevelUp;
+
+    setBalance((b: number) => b - cost);
+    const newInventory = [...inventory];
+    newInventory[index] = { ...newInventory[index], level: nextLevel };
+    setInventory(newInventory);
+
+    const boostGain = ((levelBoostMultipliers[nextLevel] - 1) * 100).toFixed(0);
+    setToastMessage(`Level ${nextLevel} upgraded! +${boostGain}% boost gained!`);
+
+    levelUpSound.currentTime = 0;
+    levelUpSound.play().catch(() => {});
+
+    setConfirmLevelUp(null);
+  };
+
+  const toggleCardSelection = (index: number) => {
+    setSelectedCards((prev: number[]) => {
+      if (prev.includes(index)) return prev.filter(i => i !== index);
+      if (prev.length >= 2) {
+        setToastMessage('You can only select 2 cards!');
+        return prev;
+      }
+      return [...prev, index];
+    });
+  };
+
+  const fuseCards = () => {
+    if (selectedCards.length !== 2) return setToastMessage('Select 2 cards!');
+
+    const [i1, i2] = selectedCards.sort((a, b) => a - b);
+    const card1 = inventory[i1];
+    const card2 = inventory[i2];
+
+    if (card1.name !== card2.name) return setToastMessage('Must be the same card!');
+    if (card1.tier === 'PLATINUM') return setToastMessage('This card is max tier!');
+
+    if (balance < fuseCost) return setToastMessage(`Not enough BIG! (${fuseCost} needed)`);
+
+    setBalance((b: number) => b - fuseCost);
+
+    const tierOrder = ['BRONZE', 'SILVER', 'GOLD', 'PLATINUM'];
+    const currentTierIndex = tierOrder.indexOf(card1.tier);
+    const newTier = tierOrder[currentTierIndex + 1];
+    const newBoost = Math.floor(card1.boost * 2.5);
+    const newName = card1.name.replace('1660', '3080').replace('3080', '4090').replace('4090', '5090');
+
+    const newCard: GPU = { ...card1, tier: newTier, boost: newBoost, name: newName, level: 1, energy: card1.energy, lastEnergyUpdate: card1.lastEnergyUpdate };
+
+    const newInventory = inventory.filter((_, i) => i !== i1 && i !== i2);
+    newInventory.push(newCard);
+
+    setInventory(newInventory);
+    setSelectedCards([]);
+
+    setToastMessage('Cards fused successfully!');
+    setFuseCelebration(true);
+    setTimeout(() => setFuseCelebration(false), 3000);
+  };
+
+  const buyInventorySlot = async (slotsToAdd: number, solAmount: number, type: 'five' | 'ten' | 'fifteen') => {
+    if (!connected || !publicKey) return setToastMessage('Wallet not connected!');
+    if (purchasedSlots[type]) return setToastMessage('This slot pack already purchased!');
+    if (maxInventorySlots + slotsToAdd > MAX_SLOTS) return setToastMessage(`Max ${MAX_SLOTS} slots possible!`);
+
+    try {
+      const tx = new Transaction().add(
+        SystemProgram.transfer({
+          fromPubkey: publicKey,
+          toPubkey: DEV_WALLET,
+          lamports: solAmount * LAMPORTS_PER_SOL,
+        })
+      );
+      const sig = await sendTransaction(tx, connection);
+      await connection.confirmTransaction(sig, 'confirmed');
+
+      setMaxInventorySlots((prev: number) => Math.min(MAX_SLOTS, prev + slotsToAdd));
+      setPurchasedSlots((prev: { five: boolean; ten: boolean; fifteen: boolean }) => ({ ...prev, [type]: true }));
+      setToastMessage(`${slotsToAdd} slots added! Total: ${Math.min(MAX_SLOTS, maxInventorySlots + slotsToAdd)}`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unknown error';
+      setToastMessage(`Payment error: ${msg}`);
+    }
+  };
+
+  const requestRepair = (index: number) => {
+    if (balance < REPAIR_COST) return setToastMessage('Not enough BIG!');
+    setConfirmRepair(index);
+  };
+
+  const confirmRepairAction = () => {
+    if (confirmRepair === null) return;
+    const index = confirmRepair;
+    setBalance((b: number) => b - REPAIR_COST);
+    setInventory((prev: GPU[]) => {
+      const newInv = [...prev];
+      newInv[index] = { ...newInv[index], energy: 100, lastEnergyUpdate: Date.now() };
+      return newInv;
+    });
+    setToastMessage('Card repaired! (+100 energy)');
+    setConfirmRepair(null);
   };
 
   const cardStyle = (glow = '#30363d') => ({
-    background: '#0d1117',
-    border: `2px solid ${glow}`,
-    borderRadius: '20px',
-    padding: '28px',
-    boxShadow: `0 0 25px ${glow}50`,
+    background: 'rgba(13, 17, 23, 0.9)',
+    border: `1px solid ${glow}`,
+    borderRadius: '12px',
+    padding: '14px',
+    boxShadow: `0 0 12px ${glow}20`,
     textAlign: 'center' as const,
   });
 
@@ -172,114 +559,404 @@ export default function App() {
     background: active ? '#238636' : 'transparent',
     color: active ? '#ffffff' : '#8b949e',
     border: active ? 'none' : '1px solid #30363d',
-    padding: '10px 18px',
-    borderRadius: '8px',
+    padding: '6px 14px',
+    borderRadius: '6px',
     cursor: 'pointer',
     fontWeight: 'bold',
-    fontSize: '14px',
+    fontSize: '12px',
   });
 
   const packBtn = (bg: string) => ({
     background: bg,
     color: '#ffffff',
     border: 'none',
-    padding: '16px 40px',
-    borderRadius: '12px',
+    padding: '10px 28px',
+    borderRadius: '8px',
     fontWeight: 'bold',
     cursor: 'pointer',
-    fontSize: '18px',
-    boxShadow: '0 6px 20px rgba(0,0,0,0.5)',
+    fontSize: '14px',
+    boxShadow: '0 3px 10px rgba(0,0,0,0.5)',
   });
 
-  return (
-    <div style={{ backgroundColor: '#010409', color: '#f0f6fc', minHeight: '100vh', padding: '20px', fontFamily: 'monospace' }}>
-      {/* NAV */}
-      <div style={{ maxWidth: '1100px', margin: '0 auto 32px auto', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-        <h1 style={{ fontSize: '26px', color: '#58a6ff' }}>GPU_LABS.EXE</h1>
-        <div style={{ display: 'flex', gap: '12px' }}>
-          <button onClick={() => setCurrentScreen('main')} style={navBtn(currentScreen === 'main')}>DASHBOARD</button>
-          <button onClick={() => setCurrentScreen('inventory')} style={navBtn(currentScreen === 'inventory')}>INVENTORY</button>
-          <button onClick={() => setCurrentScreen('upgrades')} style={navBtn(currentScreen === 'upgrades')}>UPGRADES</button>
-          <button onClick={() => setCurrentScreen('market')} style={navBtn(currentScreen === 'market')}>MARKET (GACHA)</button>
-          <WalletMultiButton />
-        </div>
+  const levelBtnStyle = (canLevelUp: boolean) => ({
+    background: canLevelUp ? '#00cc66' : '#444',
+    color: '#fff',
+    border: 'none',
+    padding: '6px 12px',
+    borderRadius: '6px',
+    marginTop: '8px',
+    fontSize: '11px',
+    cursor: canLevelUp ? 'pointer' : 'not-allowed',
+  });
+
+  if (!ready) {
+    return <div style={{ minHeight: '100vh', background: '#010409', color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>Loading...</div>;
+  }
+
+  if (currentScreen === 'shareflow' && xUsername) {
+    return (
+      <div style={{ minHeight: '100vh', background: '#050505', color: '#fff' }}>
+        <ShareFlow 
+          username={xUsername} 
+          profileImage={profileImage || ''} 
+          stats={{ hashrate: hashrate || 10, totalMined: totalMined, level: 1 }}
+          onComplete={handleShareFlowComplete}
+        />
       </div>
+    );
+  }
 
-      <div style={{ maxWidth: '1100px', margin: '0 auto' }}>
-        {/* DASHBOARD */}
-        {currentScreen === 'main' && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '32px' }}>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '24px' }}>
-              <div style={cardStyle('#facc15')}>
-                <div style={{ fontSize: '16px', color: '#8b949e' }}>BALANCE</div>
-                <div style={{ fontSize: '48px', fontWeight: 'bold', color: '#facc15' }}>
-                  {balance.toLocaleString()} BIG
-                </div>
-              </div>
-              <div style={cardStyle('#8957e5')}>
-                <div style={{ fontSize: '16px', color: '#8b949e' }}>EFFECTIVE HASHRATE</div>
-                <div style={{ fontSize: '48px', fontWeight: 'bold', color: '#8957e5' }}>
-                  {effectiveHashrate.toFixed(1)} GH/s
-                </div>
-              </div>
-              <div style={cardStyle('#56d364')}>
-                <div style={{ fontSize: '16px', color: '#8b949e' }}>TOTAL MINED</div>
-                <div style={{ fontSize: '48px', fontWeight: 'bold', color: '#56d364' }}>
-                  {totalMined.toFixed(2)} BIG
-                </div>
-              </div>
-            </div>
+  // Giriş ekranı (Modern Hero Design - Cash City Style)
+  if (!paidEntry && !xUsername) {
+    return (
+      <div className="hero-container">
+        <div className="cyber-bg"></div>
+        <div className="cyber-overlay"></div>
+        <div className="scanlines"></div>
 
-            <div style={cardStyle('#a855f7')}>
-              <div style={{ fontSize: '18px', color: '#8b949e' }}>DAILY REWARD POOL</div>
-              <div style={{ fontSize: '42px', fontWeight: 'bold', color: '#a855f7' }}>
-                100.000 BIG
-              </div>
-              <div style={{ fontSize: '16px', color: '#8b949e', marginTop: '12px' }}>
-                Aktif Kullanıcı: ~{activeUsers} kişi<br/>
-                Kişi Başı Tahmini: <strong>{rewardPerUser.toFixed(2)} BIG</strong>
-              </div>
-            </div>
-
-            <div style={cardStyle('#a855f7')}>
-              <div style={{ fontSize: '36px', fontWeight: 'bold', color: '#a855f7' }}>
-                {unclaimed.toFixed(4)} BIG
-              </div>
-              <button onClick={claimUnclaimed} style={{ marginTop: '20px', background: '#a855f7', color: '#fff', padding: '16px 60px', borderRadius: '12px', fontSize: '20px' }}>
-                CLAIM TO WALLET (ON-CHAIN)
-              </button>
+        <div className="hero-content-centered">
+          <div className="brand-header">
+            <div className="built-on">
+              <span className="solana-icon">◎</span> BUILT ON SOLANA
             </div>
           </div>
-        )}
 
-        {/* INVENTORY */}
-        {currentScreen === 'inventory' && (
-          <div style={cardStyle('#30363d')}>
-            <h2 style={{ marginBottom: '28px', textAlign: 'center' }}>MY GPU COLLECTION</h2>
-            {inventory.length === 0 ? (
-              <p style={{ textAlign: 'center' }}>Henüz kartın yok, markete git!</p>
+          <h1 className="hero-title-stacked">
+            <span className="title-line-1">BIG</span>
+            <span className="title-line-2">HASH</span>
+          </h1>
+            
+          <p className="hero-subtitle-centered">
+            Your journey to crypto empire starts here
+          </p>
+
+          <div className="hero-actions">
+            {connected ? (
+              <div className="action-group">
+                 <button
+                  onClick={payEntryFee}
+                  className="cyber-btn primary"
+                >
+                  INITIALIZE SYSTEM (0.1 SOL DEVNET)
+                </button>
+              </div>
             ) : (
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))', gap: '20px' }}>
-                {inventory.slice().reverse().map((gpu, i) => (
-                  <div key={i} style={{ background: '#161b22', padding: '18px', borderRadius: '14px', borderLeft: `6px solid ${gpu.color}` }}>
-                    <div style={{ fontSize: '12px', color: gpu.color, fontWeight: 'bold' }}>{gpu.tier}</div>
-                    <div style={{ fontWeight: 'bold' }}>{gpu.name}</div>
-                    <img src={gpu.img} alt={gpu.name} style={{ width: '100%', height: '120px', objectFit: 'contain' }} />
-                    <div style={{ color: '#56d364' }}>+{gpu.boost} GH/s</div>
-                  </div>
-                ))}
+              <div className="action-group">
+                <button
+                  onClick={() => {
+                    console.log('X ile Bağlan butonuna tıklandı');
+                    window.location.href = '/api/x-login';
+                  }}
+                  className="x-btn-large"
+                  style={{ 
+                    fontSize: '1.4rem', 
+                    padding: '22px 50px', 
+                    marginBottom: '25px',
+                    border: '2px solid #fff',
+                    background: 'rgba(0,0,0,0.6)',
+                    backdropFilter: 'blur(5px)'
+                  }}
+                >
+                  <svg width="32" height="32" viewBox="0 0 24 24" fill="currentColor">
+                    <path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/>
+                  </svg>
+                  CONNECT X TO START
+                </button>
+
+                <div className="wallet-wrapper" style={{ transform: 'scale(0.9)', opacity: 0.9 }}>
+                   <Suspense fallback={<div className="loading-wallet">Loading Wallet...</div>}>
+                    <DynamicWalletMultiButton />
+                  </Suspense>
+                  <p style={{ fontSize: '10px', color: '#888', marginTop: '8px', letterSpacing: '1px', fontWeight: 'bold' }}>
+                    DEVNET ACCESS (0.1 SOL)
+                  </p>
+                </div>
               </div>
             )}
           </div>
+
+          <div className="features-grid">
+            <div className="feature-card">
+              <div className="feature-icon">⚡</div>
+              <div className="feature-title">ENTRY FEE</div>
+              <div className="feature-desc">0.1 SOL to start mining</div>
+            </div>
+            <div className="feature-card">
+              <div className="feature-icon">🎁</div>
+              <div className="feature-title">WELCOME BONUS</div>
+              <div className="feature-desc">GTX 1660 + 5 Inventory Slots</div>
+            </div>
+            <div className="feature-card">
+              <div className="feature-icon">📈</div>
+              <div className="feature-title">UPGRADE</div>
+              <div className="feature-desc">Fuse GPUs & dominate leaderboards</div>
+            </div>
+             <div className="feature-card">
+              <div className="feature-icon">💸</div>
+              <div className="feature-title">EARN BIG</div>
+              <div className="feature-desc">Passive income simulation</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div style={{ backgroundColor: '#010409', color: '#f0f6fc', minHeight: '100vh', padding: '20px 30px', fontFamily: 'monospace', position: 'relative' }}>
+      {/* NAV + Disconnect butonu */}
+      <div style={{ maxWidth: '1000px', margin: '0 auto 25px auto', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <h1 style={{ fontSize: '18px', color: '#58a6ff' }}>BIGHASH</h1>
+        <div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}>
+          <button onClick={() => setCurrentScreen('main')} style={navBtn(currentScreen === 'main')}>Dashboard</button>
+          <button onClick={() => setCurrentScreen('upgrades')} style={navBtn(currentScreen === 'upgrades')}>Upgrades</button>
+          <button onClick={() => setCurrentScreen('market')} style={navBtn(currentScreen === 'market')}>Market</button>
+
+          {/* Flags */}
+          <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
+            <img src="https://flagcdn.com/24x18/gb.png" alt="English" onClick={() => i18n.changeLanguage('en')} style={{ width: '24px', height: '18px', borderRadius: '3px', cursor: 'pointer', opacity: i18n.language === 'en' ? 1 : 0.5, transform: i18n.language === 'en' ? 'scale(1.2)' : 'scale(1)' }} />
+            <img src="https://flagcdn.com/24x18/tr.png" alt="Türkçe" onClick={() => i18n.changeLanguage('tr')} style={{ width: '24px', height: '18px', borderRadius: '3px', cursor: 'pointer', opacity: i18n.language === 'tr' ? 1 : 0.5, transform: i18n.language === 'tr' ? 'scale(1.2)' : 'scale(1)' }} />
+            <img src="https://flagcdn.com/24x18/es.png" alt="Español" onClick={() => i18n.changeLanguage('es')} style={{ width: '24px', height: '18px', borderRadius: '3px', cursor: 'pointer', opacity: i18n.language === 'es' ? 1 : 0.5, transform: i18n.language === 'es' ? 'scale(1.2)' : 'scale(1)' }} />
+          </div>
+
+          {/* Disconnect butonu */}
+          <button
+            onClick={handleDisconnect}
+            style={{
+              background: '#ff3366',
+              color: '#fff',
+              padding: '8px 16px',
+              borderRadius: '8px',
+              border: 'none',
+              cursor: 'pointer',
+              fontSize: '14px',
+            }}
+          >
+            Disconnect
+          </button>
+
+          <Suspense fallback={<div style={{ padding: '16px', background: '#444', color: '#fff', borderRadius: '8px', textAlign: 'center' }}>Wallet Yükleniyor...</div>}>
+            <DynamicWalletMultiButton />
+          </Suspense>
+        </div>
+      </div>
+
+      {/* Screens */}
+      <div style={{ maxWidth: '1000px', margin: '0 auto' }}>
+        {currentScreen === 'main' && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '12px' }}>
+              <div style={cardStyle('#facc15')}>
+                <div style={{ fontSize: '12px', color: '#8b949e' }}>BALANCE</div>
+                <div style={{ fontSize: '24px', fontWeight: 'bold', color: '#facc15' }}>{balance.toLocaleString()} BIG</div>
+              </div>
+              <div style={cardStyle('#8957e5')}>
+                <div style={{ fontSize: '12px', color: '#8b949e' }}>HASH RATE</div>
+                <div style={{ fontSize: '24px', fontWeight: 'bold', color: '#8957e5' }}>{effectiveHashrate.toFixed(1)} GH/s</div>
+              </div>
+              <div style={cardStyle('#56d364')}>
+                <div style={{ fontSize: '12px', color: '#8b949e' }}>TOTAL MINED</div>
+                <div style={{ fontSize: '24px', fontWeight: 'bold', color: '#56d364' }}>{totalMined.toFixed(2)} BIG</div>
+              </div>
+            </div>
+
+            <div style={cardStyle('#a855f7')}>
+              <div style={{ fontSize: '13px', color: '#8b949e' }}>DAILY POOL</div>
+              <div style={{ fontSize: '26px', fontWeight: 'bold', color: '#a855f7' }}>100,000 BIG</div>
+              <div style={{ fontSize: '12px', color: '#8b949e', marginTop: '6px' }}>
+                Active ~{activeUsers} users • Per user ~{(DAILY_POOL / activeUsers).toFixed(2)} BIG
+              </div>
+            </div>
+
+            <div style={{ ...cardStyle('#ff3366'), padding: '20px', textAlign: 'center' }}>
+              <div style={{ fontSize: '28px', fontWeight: 'bold', color: '#ff3366', marginBottom: '12px' }}>
+                {unclaimed.toFixed(4)} BIG
+              </div>
+              <button
+                onClick={claimUnclaimed}
+                style={{
+                  background: 'linear-gradient(135deg, #ff3366, #cc0066)',
+                  color: '#fff',
+                  padding: '10px 45px',
+                  borderRadius: '10px',
+                  fontSize: '16px',
+                  fontWeight: 'bold',
+                  border: 'none',
+                  cursor: 'pointer',
+                  boxShadow: '0 0 20px #ff336680',
+                }}
+              >
+                CLAIM TO WALLET (0.001 SOL fee)
+              </button>
+            </div>
+
+            <div style={cardStyle('#30363d')}>
+              <h2 style={{ marginBottom: '14px', textAlign: 'center', fontSize: '18px' }}>
+                MY GPU CARDS ({inventory.length}/{Math.min(MAX_SLOTS, maxInventorySlots)})
+              </h2>
+              {inventory.length === 0 ? (
+                <p style={{ textAlign: 'center', color: '#8b949e', fontSize: '13px' }}>No cards yet!</p>
+              ) : (
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(140px, 1fr))', gap: '10px' }}>
+                  {inventory.map((gpu, index) => {
+                    const currentLevel = gpu.level || 1;
+                    const nextLevel = currentLevel + 1;
+                    const cost = levelCosts[nextLevel] || 0;
+                    const canLevelUp = currentLevel < 5 && balance >= cost;
+                    const currentMultiplier = levelBoostMultipliers[currentLevel] || 1.0;
+                    const currentBoost = gpu.boost * currentMultiplier;
+                    const energyPercent = Math.floor(gpu.energy);
+                    const isDead = energyPercent <= 0;
+                    const canRepair = energyPercent <= REPAIR_ENERGY_THRESHOLD && balance >= REPAIR_COST;
+
+                    return (
+                      <div key={index} style={{ background: '#161b22', padding: '8px', borderRadius: '8px', borderLeft: `3px solid ${gpu.color}` }}>
+                        <div style={{ fontSize: '9px', color: gpu.color, fontWeight: 'bold' }}>{gpu.tier}</div>
+                        <div style={{ fontSize: '11px', fontWeight: 'bold', margin: '3px 0' }}>{gpu.name}</div>
+                        <img src={gpu.img} alt={gpu.name} style={{ width: '100%', height: '70px', objectFit: 'contain', borderRadius: '6px' }} />
+                        <div style={{ color: isDead ? '#ff3366' : '#56d364', fontSize: '11px', marginTop: '3px' }}>
+                          +{isDead ? 0 : currentBoost.toFixed(1)} GH/s (level {currentLevel})
+                        </div>
+                        <div style={{ background: '#333', height: '8px', borderRadius: '4px', marginTop: '6px', overflow: 'hidden' }}>
+                          <div style={{ background: energyPercent > 50 ? '#00cc66' : energyPercent > 20 ? '#ffaa00' : '#ff3366', width: `${energyPercent}%`, height: '100%', transition: 'width 0.5s' }} />
+                        </div>
+                        <div style={{ fontSize: '10px', color: '#888', marginTop: '4px' }}>
+                          Energy: {energyPercent}%
+                        </div>
+                        <button
+                          onClick={() => requestRepair(index)}
+                          disabled={!canRepair}
+                          style={{
+                            background: canRepair ? '#00cc66' : '#444',
+                            color: '#fff',
+                            border: 'none',
+                            padding: '6px 12px',
+                            borderRadius: '6px',
+                            marginTop: '8px',
+                            fontSize: '11px',
+                            cursor: canRepair ? 'pointer' : 'not-allowed',
+                            opacity: canRepair ? 1 : 0.5,
+                            width: '100%',
+                          }}
+                        >
+                          Repair ({REPAIR_COST} BIG)
+                        </button>
+                        {currentLevel < 5 ? (
+                          <button
+                            onClick={() => levelUpCard(index)}
+                            disabled={!canLevelUp}
+                            style={levelBtnStyle(canLevelUp)}
+                          >
+                            Level {nextLevel} ({cost} BIG)
+                          </button>
+                        ) : (
+                          <div style={{ marginTop: '6px', fontSize: '10px', color: '#888' }}>Max Level</div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
         )}
 
-        {/* MARKET */}
+        {currentScreen === 'upgrades' && (
+          <div style={cardStyle('#30363d')}>
+            <h2 style={{ marginBottom: '28px', textAlign: 'center', fontSize: '24px' }}>Upgrades</h2>
+
+            <div style={{ marginBottom: '30px' }}>
+              <h3 style={{ color: '#58a6ff', marginBottom: '12px' }}>Buy Inventory Slots (SOL)</h3>
+              <div style={{ display: 'flex', gap: '15px', flexWrap: 'wrap', justifyContent: 'center' }}>
+                <button onClick={() => buyInventorySlot(5, 0.1, 'five')} disabled={!connected || purchasedSlots.five || maxInventorySlots >= MAX_SLOTS} style={{ ...packBtn('#21262d'), opacity: purchasedSlots.five || maxInventorySlots >= MAX_SLOTS ? 0.5 : 1, cursor: purchasedSlots.five || maxInventorySlots >= MAX_SLOTS ? 'not-allowed' : 'pointer' }}>
+                  +5 Slots (0.1 SOL) {purchasedSlots.five && '(Purchased)'}
+                </button>
+                <button onClick={() => buyInventorySlot(10, 0.3, 'ten')} disabled={!connected || purchasedSlots.ten || maxInventorySlots >= MAX_SLOTS} style={{ ...packBtn('#238636'), opacity: purchasedSlots.ten || maxInventorySlots >= MAX_SLOTS ? 0.5 : 1, cursor: purchasedSlots.ten || maxInventorySlots >= MAX_SLOTS ? 'not-allowed' : 'pointer' }}>
+                  +10 Slots (0.3 SOL) {purchasedSlots.ten && '(Purchased)'}
+                </button>
+                <button onClick={() => buyInventorySlot(15, 0.5, 'fifteen')} disabled={!connected || purchasedSlots.fifteen || maxInventorySlots >= MAX_SLOTS} style={{ ...packBtn('#8957e5'), opacity: purchasedSlots.fifteen || maxInventorySlots >= MAX_SLOTS ? 0.5 : 1, cursor: purchasedSlots.fifteen || maxInventorySlots >= MAX_SLOTS ? 'not-allowed' : 'pointer' }}>
+                  +15 Slots (0.5 SOL) {purchasedSlots.fifteen && '(Purchased)'}
+                </button>
+              </div>
+              {!connected && <p style={{ textAlign: 'center', color: '#ff3366', marginTop: '10px' }}>Wallet not connected!</p>}
+            </div>
+
+            <div>
+              <h3 style={{ color: '#ffaa00', marginBottom: '12px' }}>Card Fusion</h3>
+              {inventory.length === 0 ? (
+                <p style={{ textAlign: 'center', color: '#8b949e' }}>No cards yet</p>
+              ) : (
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(160px, 1fr))', gap: '12px' }}>
+                  {inventory.map((gpu, index) => {
+                    const isSelected = selectedCards.includes(index);
+                    const isMaxTier = gpu.tier === 'PLATINUM';
+                    return (
+                      <div
+                        key={index}
+                        style={{
+                          background: '#161b22',
+                          padding: '10px',
+                          borderRadius: '8px',
+                          borderLeft: `3px solid ${gpu.color}`,
+                          border: isSelected ? '3px solid #00ffaa' : '1px solid #444',
+                          position: 'relative',
+                          cursor: isMaxTier ? 'not-allowed' : 'pointer',
+                          opacity: isMaxTier ? 0.7 : 1,
+                          boxShadow: isSelected ? '0 0 20px #00ffaa80' : 'none',
+                        }}
+                        onClick={() => !isMaxTier && toggleCardSelection(index)}
+                      >
+                        <div style={{ fontSize: '10px', color: gpu.color, fontWeight: 'bold' }}>{gpu.tier}</div>
+                        <div style={{ fontSize: '12px', fontWeight: 'bold', margin: '4px 0' }}>{gpu.name}</div>
+                        <img src={gpu.img} alt={gpu.name} style={{ width: '100%', height: '80px', objectFit: 'contain', borderRadius: '6px' }} />
+                        <div style={{ color: '#56d364', fontSize: '12px', marginTop: '4px' }}>
+                          +{gpu.boost} GH/s (level {gpu.level || 1})
+                        </div>
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (window.confirm("Delete this card?")) {
+                              const newInventory = inventory.filter((_, i) => i !== index);
+                              setInventory(newInventory);
+                              setHashrate((prev: number) => prev - gpu.boost);
+                              setToastMessage("Card deleted!");
+                            }
+                          }}
+                          style={{
+                            background: '#ff3366',
+                            color: '#fff',
+                            border: 'none',
+                            padding: '6px 12px',
+                            borderRadius: '6px',
+                            marginTop: '8px',
+                            fontSize: '11px',
+                            cursor: 'pointer',
+                            width: '100%'
+                          }}
+                        >
+                          Delete Card
+                        </button>
+                        {isMaxTier && <div style={{ marginTop: '8px', fontSize: '11px', color: '#ffaa00' }}>Max Tier</div>}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+              {selectedCards.length === 2 && (
+                <button onClick={fuseCards} style={{ marginTop: '20px', background: '#ffaa00', color: '#000', padding: '12px 30px', borderRadius: '10px', fontWeight: 'bold', fontSize: '15px', width: '100%', cursor: 'pointer' }}>
+                  Fuse Cards (10 BIG)
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         {currentScreen === 'market' && (
-          <div style={{ ...cardStyle('#58a6ff'), textAlign: 'center', minHeight: '650px', borderRadius: '20px', position: 'relative', overflow: 'hidden' }}>
+          <div style={{ ...cardStyle('#58a6ff'), textAlign: 'center', minHeight: '600px' }}>
             {!isOpening && !multiDrop && (
               <div style={{ padding: '80px 20px' }}>
-                <img src="https://media.giphy.com/media/DJeE2LLTwqIfzF4Dpx/giphy.gif" alt="Mystery Pack" style={{ width: '360px', maxWidth: '85%', height: 'auto', borderRadius: '24px', boxShadow: '0 0 80px #58a6ff, 0 0 160px #8957e580', animation: 'floatGlow 6s infinite ease-in-out' }} />
-                <h2 style={{ fontSize: '34px', margin: '50px 0 40px 0', textShadow: '0 0 25px #58a6ff' }}>GPU MYSTERY PACKS</h2>
+                <img src="https://media.giphy.com/media/DJeE2LLTwqIfzF4Dpx/giphy.gif" alt="Mystery Pack" style={{ width: '360px', maxWidth: '85%', height: 'auto', borderRadius: '24px', boxShadow: '0 0 80px #58a6ff' }} />
+                <h2 style={{ fontSize: '34px', margin: '50px 0 40px 0' }}>Packs</h2>
                 <div style={{ display: 'flex', justifyContent: 'center', gap: '30px', flexWrap: 'wrap' }}>
                   <button onClick={() => openPacks(1)} style={packBtn('#21262d')}>x1 (1 BIG)</button>
                   <button onClick={() => openPacks(5)} style={packBtn('#238636')}>x5 (5 BIG)</button>
@@ -287,41 +964,142 @@ export default function App() {
                 </div>
               </div>
             )}
-
             {isOpening && (
               <div style={{ height: '100%', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: '40px 20px' }}>
-                <img src="https://media.giphy.com/media/DJeE2LLTwqIfzF4Dpx/giphy.gif" alt="Opening Pack" style={{ width: '500px', maxWidth: '90%', height: 'auto', borderRadius: '28px', boxShadow: '0 0 120px #a855f7, 0 0 240px #58a6ff', animation: 'scalePulse 4s infinite' }} />
-                <h2 style={{ fontSize: '42px', marginTop: '40px', color: '#fbbf24', textShadow: '0 0 35px #fbbf24' }}>UNBOXING EPIC PACK...</h2>
+                <img src="https://media.giphy.com/media/DJeE2LLTwqIfzF4Dpx/giphy.gif" alt="Opening Pack" style={{ width: '500px', maxWidth: '90%', height: 'auto', borderRadius: '28px', boxShadow: '0 0 120px #a855f7' }} />
+                <h2 style={{ fontSize: '42px', marginTop: '40px', color: '#fbbf24' }}>Opening...</h2>
               </div>
             )}
-
             {multiDrop && !isOpening && (
               <div style={{ padding: '40px 20px' }}>
-                <h2 style={{ marginBottom: '32px', color: '#fbbf24' }}>LEGENDARY PULLS!</h2>
+                <h2 style={{ marginBottom: '32px', color: '#fbbf24' }}>Your Pulls</h2>
                 <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: '24px', maxWidth: '1000px', margin: '0 auto' }}>
                   {multiDrop.map((gpu, i) => (
-                    <div key={i} style={{ background: 'linear-gradient(135deg, #161b22, #0d1117)', border: `3px solid ${gpu.color}`, borderRadius: '16px', padding: '20px', width: '240px', animation: `cardReveal ${0.7 + i * 0.35}s ease-out forwards`, opacity: 0, transform: 'translateY(80px) scale(0.7)', boxShadow: `0 0 30px ${gpu.color}50` }}>
-                      <img src={gpu.img} alt={gpu.name} style={{ width: '100%', height: '140px', objectFit: 'contain', marginBottom: '16px', borderRadius: '10px', filter: 'drop-shadow(0 10px 20px rgba(0,0,0,0.6))' }} />
+                    <div key={i} style={{ background: 'linear-gradient(135deg, #161b22, #0d1117)', border: `3px solid ${gpu.color}`, borderRadius: '16px', padding: '20px', width: '240px' }}>
+                      <img src={gpu.img} alt={gpu.name} style={{ width: '100%', height: '140px', objectFit: 'contain', marginBottom: '16px', borderRadius: '10px' }} />
                       <div style={{ fontSize: '12px', color: gpu.color, fontWeight: 'bold' }}>{gpu.tier}</div>
                       <div style={{ fontWeight: 'bold', fontSize: '16px', margin: '8px 0' }}>{gpu.name}</div>
                       <div style={{ fontSize: '15px', color: '#56d364' }}>+{gpu.boost} GH/s</div>
                     </div>
                   ))}
                 </div>
-                <button onClick={() => setMultiDrop(null)} style={{ ...packBtn('#238636'), marginTop: '50px', padding: '18px 70px', fontSize: '20px', boxShadow: '0 0 25px #23863690' }}>
-                  INSTALL CARDS
+                <button onClick={() => setMultiDrop(null)} style={{ ...packBtn('#238636'), marginTop: '50px' }}>
+                  Place Cards
                 </button>
               </div>
             )}
           </div>
         )}
+
+        {currentScreen === 'devnet' && xUsername && (
+          <DevnetDashboard 
+            username={xUsername} 
+            profileImage={profileImage || ''}
+            onBack={() => setCurrentScreen('main')}
+          />
+        )}
       </div>
 
-      <style jsx>{`
-        @keyframes floatGlow { 0%, 100% { transform: translateY(0) scale(1); } 50% { transform: translateY(-15px) scale(1.05); } }
-        @keyframes scalePulse { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.08); } }
-        @keyframes cardReveal { to { opacity: 1; transform: translateY(0) scale(1); } }
-      `}</style>
+      {/* Toast */}
+      {toastMessage && (
+        <div style={{
+          position: 'fixed',
+          top: '50%',
+          left: '50%',
+          transform: 'translate(-50%, -50%)',
+          background: 'rgba(0, 0, 0, 0.85)',
+          color: '#fff',
+          padding: '14px 28px',
+          borderRadius: '12px',
+          boxShadow: '0 0 20px rgba(0, 0, 0, 0.8)',
+          fontSize: '14px',
+          fontWeight: 'bold',
+          zIndex: 1000,
+          pointerEvents: 'none',
+          textAlign: 'center',
+          maxWidth: '80%',
+        }}>
+          {toastMessage}
+        </div>
+      )}
+
+      {/* Level Up Confirm */}
+      {confirmLevelUp && (
+        <div style={{
+          position: 'fixed',
+          top: '50%',
+          left: '50%',
+          transform: 'translate(-50%, -50%)',
+          background: 'rgba(0, 0, 0, 0.9)',
+          color: '#fff',
+          padding: '24px',
+          borderRadius: '12px',
+          boxShadow: '0 0 30px rgba(0, 0, 0, 0.8)',
+          zIndex: 2000,
+          textAlign: 'center',
+          minWidth: '300px',
+        }}>
+          <h3 style={{ marginBottom: '16px' }}>Level Up</h3>
+          <p style={{ marginBottom: '20px' }}>
+            Upgrade to level {confirmLevelUp.nextLevel} for {confirmLevelUp.cost} BIG?<br/>
+            Gain: +{((levelBoostMultipliers[confirmLevelUp.nextLevel] - 1) * 100).toFixed(0)}% boost!
+          </p>
+          <div style={{ display: 'flex', gap: '16px', justifyContent: 'center' }}>
+            <button onClick={confirmLevelUpAction} style={{ background: '#00cc66', color: '#000', padding: '10px 24px', borderRadius: '8px', border: 'none', fontWeight: 'bold', cursor: 'pointer' }}>Confirm</button>
+            <button onClick={() => setConfirmLevelUp(null)} style={{ background: '#444', color: '#fff', padding: '10px 24px', borderRadius: '8px', border: 'none', fontWeight: 'bold', cursor: 'pointer' }}>Cancel</button>
+          </div>
+        </div>
+      )}
+
+      {/* Repair Confirm */}
+      {confirmRepair !== null && (
+        <div style={{
+          position: 'fixed',
+          top: '50%',
+          left: '50%',
+          transform: 'translate(-50%, -50%)',
+          background: 'rgba(0, 0, 0, 0.9)',
+          color: '#fff',
+          padding: '24px',
+          borderRadius: '12px',
+          boxShadow: '0 0 30px rgba(0, 0, 0, 0.8)',
+          zIndex: 2000,
+          textAlign: 'center',
+          minWidth: '300px',
+        }}>
+          <h3>Repair Card</h3>
+          <p>Repair for {REPAIR_COST} BIG?<br/>(Energy to 100%)</p>
+          <div style={{ display: 'flex', gap: '16px', justifyContent: 'center' }}>
+            <button onClick={confirmRepairAction} style={{ background: '#00cc66', color: '#000', padding: '10px 24px', borderRadius: '8px', border: 'none', fontWeight: 'bold', cursor: 'pointer' }}>Yes, Repair</button>
+            <button onClick={() => setConfirmRepair(null)} style={{ background: '#444', color: '#fff', padding: '10px 24px', borderRadius: '8px', border: 'none', fontWeight: 'bold', cursor: 'pointer' }}>Cancel</button>
+          </div>
+        </div>
+      )}
+
+      {fuseCelebration && (
+        <div style={{
+          position: 'fixed',
+          top: 0,
+          left: 0,
+          width: '100%',
+          height: '100%',
+          pointerEvents: 'none',
+          zIndex: 1500,
+          background: 'rgba(0, 0, 0, 0.1)',
+        }}>
+          <div style={{
+            position: 'absolute',
+            top: '50%',
+            left: '50%',
+            transform: 'translate(-50%, -50%)',
+            fontSize: '50px',
+            color: '#ffaa00',
+            animation: 'celebrate 3s ease-out forwards',
+          }}>
+            Cards Fused!
+          </div>
+        </div>
+      )}
     </div>
   );
 }
